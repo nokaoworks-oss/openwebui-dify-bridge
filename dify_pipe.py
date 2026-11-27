@@ -1,44 +1,80 @@
 """
 title: Dify
-description: Dify のチャットアプリ（チャットボット / エージェント / チャットフロー）を Open WebUI のモデルとして呼び出し、ナレッジの引用元を右パネルのファイルプレビューで開けるようにする
-version: 0.5.1
-requirements: httpx, pypdfium2, charset-normalizer
+description: Dify のチャットアプリ（チャットボット / エージェント / チャットフロー）を Open WebUI のモデルとして呼び出し、ナレッジの引用元を右パネルのファイルプレビューで開けるようにする。複数アプリに対応し、モデル名は Dify のアプリ名
+version: 0.6.0
 """
 
+# 依存ライブラリは Open WebUI 本体に含まれるもの（httpx / pypdf / charset-normalizer）だけを使う。
+# frontmatter に requirements を書くと、インターネットに出られないサーバーで pip が失敗して関数ごと読み込めなくなるため書かない。
+
 import asyncio
+import hashlib
 import io
 import json
 import mimetypes
+import time
 import unicodedata
 import uuid
 
 import httpx
 from pydantic import BaseModel, Field
 
+APP_NAME_TTL = 300  # アプリ名を Dify から取り直す間隔（秒）
+
 
 class Pipe:
     class Valves(BaseModel):
         DIFY_BASE_URL: str = Field(default="http://localhost/v1", description="Dify API のベース URL")
-        DIFY_API_KEY: str = Field(default="", description="Dify アプリの API キー（app-...）")
+        DIFY_API_KEYS: str = Field(
+            default="", description="Dify アプリの API キー（app-...）。複数のアプリを使う場合はカンマか改行で区切る。モデル名は各アプリの名前になる"
+        )
         DIFY_DATASET_API_KEY: str = Field(default="", description="Dify ナレッジの API キー（dataset-...）。空なら引用元ファイルを用意しない")
-        MODEL_NAME: str = Field(default="Dify", description="Open WebUI のモデル一覧に表示する名前")
 
     def __init__(self):
         self.valves = self.Valves()
-        # Open WebUI の chat_id -> Dify の conversation_id（メモリ上のみ。Open WebUI を再起動すると消える）
+        # 「アプリ:Open WebUI の chat_id」-> Dify の conversation_id（メモリ上のみ。Open WebUI を再起動すると消える）
         self.conversations: dict[str, str] = {}
+        # API キー -> (アプリ名, 取得時刻)
+        self.app_names: dict[str, tuple[str, float]] = {}
 
-    def pipes(self):
-        return [{"id": "dify", "name": self.valves.MODEL_NAME}]
+    def _keys(self) -> dict[str, str]:
+        """モデルの ID（API キーのハッシュ）-> API キー"""
+        keys = [k.strip() for k in self.valves.DIFY_API_KEYS.replace("\n", ",").split(",") if k.strip()]
+        return {hashlib.sha256(k.encode()).hexdigest()[:12]: k for k in keys}
+
+    async def _app_name(self, client: httpx.AsyncClient, key: str) -> str:
+        cached = self.app_names.get(key)
+        if cached and time.time() - cached[1] < APP_NAME_TTL:
+            return cached[0]
+        try:
+            r = await client.get(f"{self.valves.DIFY_BASE_URL.rstrip('/')}/info", headers={"Authorization": f"Bearer {key}"})
+            name = r.raise_for_status().json().get("name") or "Dify"
+            self.app_names[key] = (name, time.time())
+            return name
+        except Exception as e:
+            print(f"[dify pipe] app name lookup failed: {e}")
+            return cached[0] if cached else f"Dify（…{key[-4:]}・接続できません）"
+
+    async def pipes(self):
+        keys = self._keys()
+        if not keys:
+            return [{"id": "setup", "name": "Dify（関数の Valves で DIFY_API_KEYS を設定してください）"}]
+        async with httpx.AsyncClient(timeout=5) as client:
+            names = await asyncio.gather(*(self._app_name(client, k) for k in keys.values()))
+        return [{"id": app_id, "name": name} for app_id, name in zip(keys, names)]
 
     async def pipe(self, body: dict, __user__: dict = None, __chat_id__: str = None, __task__=None, __event_emitter__=None):
-        if not self.valves.DIFY_API_KEY:
-            yield "エラー: 関数の設定（Valves）で DIFY_API_KEY を入力してください。"
+        app_id = str(body.get("model", "")).split(".", 1)[-1]
+        api_key = self._keys().get(app_id)
+        if not api_key:
+            yield "エラー: このモデルに対応する Dify アプリの API キーがありません。関数の Valves で DIFY_API_KEYS を確認してください。"
             return
 
         query = _last_user_text(body.get("messages", []))
+        # 会話はアプリごとに分ける（同じチャットでモデルを切り替えても、別アプリの会話 ID を送らない）
+        conv_key = f"{app_id}:{__chat_id__}" if __chat_id__ else ""
         # タイトル生成などの内部タスクは、会話を引き継がない単発の呼び出しにする
-        conversation_id = "" if __task__ else self.conversations.get(__chat_id__ or "", "")
+        conversation_id = "" if __task__ else self.conversations.get(conv_key, "")
         user_id = (__user__ or {}).get("id", "openwebui")
         payload = {
             "inputs": {},
@@ -47,7 +83,7 @@ class Pipe:
             "conversation_id": conversation_id,
             "user": user_id,
         }
-        headers = {"Authorization": f"Bearer {self.valves.DIFY_API_KEY}"}
+        headers = {"Authorization": f"Bearer {api_key}"}
         url = self.valves.DIFY_BASE_URL.rstrip("/") + "/chat-messages"
         resources = []
 
@@ -61,8 +97,8 @@ class Pipe:
                         continue
                     event = json.loads(line[5:])
                     kind = event.get("event")
-                    if event.get("conversation_id") and __chat_id__ and not __task__:
-                        self.conversations[__chat_id__] = event["conversation_id"]
+                    if event.get("conversation_id") and conv_key and not __task__:
+                        self.conversations[conv_key] = event["conversation_id"]
                     if kind in ("message", "agent_message"):
                         yield event.get("answer", "")
                     elif kind == "message_end":
@@ -151,7 +187,7 @@ class Pipe:
         if is_pdf:
             try:
                 page = await asyncio.to_thread(_find_page, data, r.get("content", ""))
-            except Exception as e:  # pypdfium2 が無いなどでページが分からなくても、ファイルは開けるようにする
+            except Exception as e:  # ページが分からなくても、ファイルは開けるようにする（1 ページ目から表示）
                 print(f"[dify pipe] page lookup failed: {e}")
         return file_id, page
 
@@ -178,8 +214,10 @@ def _to_utf8(data: bytes) -> bytes:
             return data.decode(enc).encode("utf-8")
         except UnicodeDecodeError:
             pass
-    from charset_normalizer import from_bytes
-
+    try:
+        from charset_normalizer import from_bytes  # Open WebUI が依存する requests に含まれる
+    except ImportError:
+        return data
     best = from_bytes(data).best()
     return str(best).encode("utf-8") if best else data
 
@@ -194,16 +232,17 @@ def _norm(s: str) -> str:
 
 
 def _find_page(pdf: bytes, chunk: str, max_pages: int = 300) -> int | None:
-    """PDF の本文からチャンクの位置を探し、そのページ番号（0 始まり）を返す。見つからなければ None。"""
-    import pypdfium2 as pdfium
+    """PDF の本文からチャンクの位置を探し、そのページ番号（0 始まり）を返す。見つからなければ None。
+    pypdf は Open WebUI 本体の依存ライブラリなので、追加のインストールは不要。"""
+    from pypdf import PdfReader
 
     target = _norm(chunk)
     if not target:
         return None
-    doc = pdfium.PdfDocument(pdf)
+    pages = PdfReader(io.BytesIO(pdf)).pages
     text, page_of = [], []
-    for p in range(min(len(doc), max_pages)):
-        t = _norm(doc[p].get_textpage().get_text_range())
+    for p in range(min(len(pages), max_pages)):
+        t = _norm(pages[p].extract_text() or "")
         text.append(t)
         page_of.extend([p] * len(t))
     stream = "".join(text)

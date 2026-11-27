@@ -13,16 +13,23 @@ Open WebUI から Dify のアプリを呼び出し、Dify ナレッジの引用�
 
 ## 仕組み
 
-1. Open WebUI のモデル一覧に `dify.dify`（表示名は Valve `MODEL_NAME`）が出る。`pipes()` で 1 モデルを返すマニフォールド形式。
-2. `pipe()` が Dify の `POST /v1/chat-messages`（`response_mode: streaming`）を呼び、`message` / `agent_message` イベントの `answer` を順に返す。
-   - Open WebUI の `chat_id` → Dify の `conversation_id` を `self.conversations`（メモリ）に保持して会話を引き継ぐ。
+1. Valve `DIFY_API_KEYS`（カンマ / 改行区切り）のアプリごとに、`pipes()`（async のマニフォールド）が 1 モデルを返す。
+   - モデル ID は `dify.<sha256(API キー)の先頭 12 桁>`。キーを作り直すと ID が変わる。
+   - 表示名は Dify の `GET /v1/info` の `name`（アプリ名）。`APP_NAME_TTL`（300 秒）だけメモリにキャッシュ。取得失敗時は前回の名前、無ければ「Dify（…末尾4文字・接続できません）」。
+   - キーが 1 つも無いときは `setup` というモデルを 1 つ出し、選ぶと設定を促すメッセージを返す。
+2. `pipe()` は `body["model"]` の `.` 以降でアプリを特定し、Dify の `POST /v1/chat-messages`（`response_mode: streaming`）を呼んで、`message` / `agent_message` イベントの `answer` を順に返す。
+   - 「アプリ ID:Open WebUI の chat_id」→ Dify の `conversation_id` を `self.conversations`（メモリ）に保持して会話を引き継ぐ。チャットの途中でモデルを切り替えても、別アプリの会話 ID は送らない。
    - タイトル生成などの内部タスク（`__task__` あり）は会話を引き継がない単発呼び出し。
    - `workflow_finished` の `status: failed` と `error` イベントは、エラー文として回答に出す（出さないとフロー失敗時に質問文のオウム返しだけが見える）。
 3. `message_end` の `metadata.retriever_resources`（Dify アプリの「引用と帰属」がオンのときだけ入る）から引用を作り、`__event_emitter__` で `type: "source"` イベントを送る。
 4. Valve `DIFY_DATASET_API_KEY` があれば、引用された文書の元ファイルを `GET /v1/datasets/{dataset_id}/documents/{document_id}/download`（署名付き URL を返す）で取得し、Open WebUI のファイルとして保存する。
    - ファイル ID は `uuid5("dify-original:{user_id}:{document_id}")`。同じ文書は 2 回目以降ダウンロードしない。
    - テキスト系（`TEXT_EXTS`）は UTF-8 に変換してから保存（Open WebUI のプレビューは UTF-8 しか読めない）。
-   - PDF は `pypdfium2` で本文を取り出し、チャンクが含まれるページ（0 始まり）を探す。失敗しても致命的にしない。
+   - PDF は `pypdf` で本文を取り出し、チャンクが含まれるページ（0 始まり）を探す。失敗しても致命的にしない（1 ページ目から表示）。開発時に `pypdfium2` と比べ、ナレッジの PDF 3 件・159 チャンクすべてで同じページになることを確認済み。
+
+### 依存ライブラリを増やさない理由
+
+Open WebUI は関数の frontmatter の `requirements:` を pip でインストールし、**失敗すると例外を上げて関数の読み込み自体が失敗する**（0.13.5 の `utils/plugin.py` の `install_frontmatter_requirements`）。移行先はインターネットに出られない可能性があるため、frontmatter に `requirements` を書かず、Open WebUI 本体の依存（`httpx`・`pypdf`・`requests` 経由の `charset-normalizer`）だけを使う。新しいライブラリが必要になった場合は、frontmatter に書かずに wheel を用意して Open WebUI の環境へ事前に入れること。
 5. 引用の `metadata` に `file_id` と `page` を付ける。Open WebUI はクリック時に右パネルでそのファイルをプレビューする。
 
 ## 依存している非公開の動き（アップデートで壊れうる箇所）
@@ -44,7 +51,7 @@ README の手順どおり。管理画面で手作業でもよいが、API で入
 
 ```bash
 BASE=https://<open-webui>   KEY=<管理者の API キー>
-# 新規登録（id は "dify" 固定。モデル ID が dify.dify になる）
+# 新規登録（関数 id は "dify"。モデル ID は dify.<キーのハッシュ> になる）
 python3 - <<'EOF' > /tmp/fn.json
 import json; print(json.dumps({"id": "dify", "name": "Dify", "content": open("dify_pipe.py", encoding="utf-8").read(), "meta": {"description": "Dify bridge"}}))
 EOF
@@ -52,14 +59,14 @@ curl -sf -X POST "$BASE/api/v1/functions/create" -H "Authorization: Bearer $KEY"
 # 2 回目以降は .../functions/id/dify/update に同じ内容を POST
 curl -sf -X POST "$BASE/api/v1/functions/id/dify/toggle" -H "Authorization: Bearer $KEY"   # 有効化（トグルなので状態に注意）
 curl -sf -X POST "$BASE/api/v1/functions/id/dify/valves/update" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -d '{"DIFY_BASE_URL":"https://<dify>/v1","DIFY_API_KEY":"app-...","DIFY_DATASET_API_KEY":"dataset-...","MODEL_NAME":"Dify"}'
+  -d '{"DIFY_BASE_URL":"https://<dify>/v1","DIFY_API_KEYS":"app-...,app-...","DIFY_DATASET_API_KEY":"dataset-..."}'
 ```
 
 API キーはリポジトリやログに残さないこと。Valves は Open WebUI の DB に保存される。
 
 ## 動作確認のチェックリスト
 
-1. モデル一覧に「Dify」が出る
+1. モデル一覧に、登録したアプリが Dify 上のアプリ名で出る（「接続できません」が出たらキーか `DIFY_BASE_URL` を確認）
 2. ナレッジに関係ない質問で、回答がストリーミングで返る
 3. 続けて質問し、前の発言を踏まえた回答になる（会話の引き継ぎ）
 4. ナレッジに関係する質問で、回答の下に「N 件のソース」が出る
