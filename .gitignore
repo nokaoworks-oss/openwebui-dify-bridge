@@ -1,0 +1,8 @@
+# Python 仮想環境
+venv/
+__pycache__/
+*.pyc
+
+# Open WebUI のデータ（チャット履歴・アップロードファイル）と秘密鍵
+data/
+.webui_secret_key

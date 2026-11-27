@@ -1,0 +1,2 @@
+# WSL の bash で実行するため、シェルスクリプトは常に LF
+*.sh text eol=lf
