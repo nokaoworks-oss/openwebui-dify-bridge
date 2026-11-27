@@ -1,7 +1,7 @@
 """
 title: Dify
 description: Dify のチャットアプリ（チャットボット / エージェント / チャットフロー）を Open WebUI のモデルとして呼び出し、ナレッジの引用元を右パネルのファイルプレビューで開けるようにする
-version: 0.5.0
+version: 0.5.1
 requirements: httpx, pypdfium2, charset-normalizer
 """
 
@@ -147,7 +147,13 @@ class Pipe:
                     meta={"name": name, "content_type": mimetypes.guess_type(name)[0], "size": len(data), "source": "dify"},
                 ),
             )
-        return file_id, (await asyncio.to_thread(_find_page, data, r.get("content", "")) if is_pdf else None)
+        page = None
+        if is_pdf:
+            try:
+                page = await asyncio.to_thread(_find_page, data, r.get("content", ""))
+            except Exception as e:  # pypdfium2 が無いなどでページが分からなくても、ファイルは開けるようにする
+                print(f"[dify pipe] page lookup failed: {e}")
+        return file_id, page
 
 
 def _last_user_text(messages: list) -> str:
