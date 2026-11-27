@@ -26,11 +26,11 @@ Open WebUI から Dify のアプリを呼び出し、Dify ナレッジの引用�
    - ファイル ID は `uuid5("dify-original:{user_id}:{document_id}")`。同じ文書は 2 回目以降ダウンロードしない。
    - テキスト系（`TEXT_EXTS`）は UTF-8 に変換してから保存（Open WebUI のプレビューは UTF-8 しか読めない）。
    - PDF は `pypdf` で本文を取り出し、チャンクが含まれるページ（0 始まり）を探す。失敗しても致命的にしない（1 ページ目から表示）。開発時に `pypdfium2` と比べ、ナレッジの PDF 3 件・159 チャンクすべてで同じページになることを確認済み。
+5. 引用の `metadata` に `file_id` と `page` を付ける。Open WebUI はクリック時に右パネルでそのファイルをプレビューする。
 
 ### 依存ライブラリを増やさない理由
 
 Open WebUI は関数の frontmatter の `requirements:` を pip でインストールし、**失敗すると例外を上げて関数の読み込み自体が失敗する**（0.13.5 の `utils/plugin.py` の `install_frontmatter_requirements`）。移行先はインターネットに出られない可能性があるため、frontmatter に `requirements` を書かず、Open WebUI 本体の依存（`httpx`・`pypdf`・`requests` 経由の `charset-normalizer`）だけを使う。新しいライブラリが必要になった場合は、frontmatter に書かずに wheel を用意して Open WebUI の環境へ事前に入れること。
-5. 引用の `metadata` に `file_id` と `page` を付ける。Open WebUI はクリック時に右パネルでそのファイルをプレビューする。
 
 ## 依存している非公開の動き（アップデートで壊れうる箇所）
 
@@ -85,6 +85,29 @@ API キーはリポジトリやログに残さないこと。Valves は Open Web
 | 右パネルが空 | テキスト系ファイルが UTF-8 以外で保存された（関数は v0.5 以降で変換済み）、またはダウンロード失敗 |
 | 引用はあるがファイルが開かない | `DIFY_DATASET_API_KEY` が無い・誤り、または Dify が返すダウンロード URL に Open WebUI のサーバーから届かない（Dify の `FILES_URL` の設定次第で絶対 URL になる。相対 URL なら `DIFY_BASE_URL` のホストを補う）。Open WebUI のログに `[dify pipe] citation file failed:` が出る |
 | ナレッジがヒットしない | エコノミー（キーワード）方式のナレッジは、カタカナだけの語で検索にかからない。Shift_JIS の CSV は Dify 取り込み時に文字化けする |
+
+## 「会話が続かない」問題（Dify 側のフロー構成）
+
+利用者から「直前の回答を踏まえた質問（第5条は？／第4条の詳細は？）に答えられない」という課題が出た。原因は Dify チャットフローのナレッジ検索が `sys.query`（今回の質問文だけ）で検索すること。LLM ノードのメモリは有効でも検索には効かない。Open WebUI の関数では解決しない（関数は query と conversation_id を渡すだけ）。
+
+対処は README の「会話が続かない…場合の Dify 側の対処」のとおり、検索の前に「質問の書き換え」LLM ノードを入れ、検索のクエリ変数をその出力にする。
+
+開発 PC（qwen2.5:1.5b）での検証結果（2026-11-28）:
+
+| | 2 問目「5番目の項目の詳細は？」の検索文 | 検索ヒット |
+|---|---|---|
+| 対処前 | 「5番目の項目の詳細は？」（質問そのまま） | 0 件 |
+| 対処後 | 前の回答の内容を補った文 | 3 件 |
+
+- 仕組みとして検索文に会話の文脈が入り、ヒットするようになることは確認した。ただし 1.5B のモデルは書き換えの指示をよく守らず（質問ではなく回答のような文を出す、1 問目で語の繰り返しを出す）、1 問目の回答自体も資料と違う内容だったため、**回答の正しさは移行先の LiteLLM のモデルで確認が必要**。
+- 書き換えノードに出力上限が無いと、小さいモデルで生成が 10 分以上止まらなくなった。上限（Ollama は `num_predict`、OpenAI 互換は `max_tokens`）を必ず付ける。
+- LLM 呼び出しが 1 回増えるため、応答が書き換え 1 回分遅くなる。
+
+### Dify のフローを API で編集するときの注意
+
+- 下書きの保存は `POST /console/api/apps/{app_id}/workflows/draft`（`graph` / `features` / `conversation_variables` / `hash`。Dify 1.20 は `environment_variables` を送ると 400）、公開は `POST .../workflows/publish`。ブラウザのサインイン済みページから `X-CSRF-Token`（cookie `csrf_token` の値）を付けて呼ぶ。
+- **そのアプリの編集画面を開いたままだと、画面側の自動保存で古い構成に上書きされる**（実際に 4 秒後に戻された）。編集画面を閉じて（アプリ一覧などに移動して）から保存し、保存後に開き直す。
+- 通常は Dify の画面で編集すればよい。上の方法は画面操作が難しいときの代替。
 
 ## 既知の制約
 
