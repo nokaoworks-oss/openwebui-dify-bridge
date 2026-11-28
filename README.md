@@ -8,6 +8,21 @@ Open WebUI のチャット画面から Dify のアプリを呼び出すための
 - Open WebUI 本体のコードは変更しません。管理者パネルの「関数」に登録して使います。
 - 仕組み・依存している箇所・トラブルシューティングは [CLAUDE.md](CLAUDE.md) にまとめています。
 
+## 構成
+
+![openwebui-dify-bridge のシステム構成図](docs/architecture.svg)
+
+| # | 流れ | 使う API |
+|---|---|---|
+| ① | 利用者が Open WebUI でアプリ（モデル）を選んで質問する | — |
+| ② | 関数が質問と会話 ID を Dify に送る | `POST /v1/chat-messages`（アプリの API キー）。モデル一覧の表示名は `GET /v1/info` |
+| ③ | Dify のチャットフローが LiteLLM のモデルを呼ぶ（質問の書き換え・回答） | Dify の設定どおり |
+| ④ | 関数が回答を逐次受け取って表示し、最後に引用情報を受け取る | ②のストリーミング応答 |
+| ⑤ | 関数が引用元の元ファイルを取得し、Open WebUI に保存する | `GET /v1/datasets/{id}/documents/{id}/download`（ナレッジの API キー） |
+| ⑥ | 利用者が引用をクリックすると、右パネルに元ファイルが開く | Open WebUI 標準のプレビュー |
+
+タイトル・タグ・関連質問の生成（タスクモデル）は Dify を通さず、Open WebUI から LiteLLM のモデルを直接使います。
+
 ## 前提
 
 - Open WebUI（動作確認: 0.13.5）

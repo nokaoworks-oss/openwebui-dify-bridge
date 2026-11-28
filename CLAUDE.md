@@ -13,6 +13,8 @@ Open WebUI から Dify のアプリを呼び出し、Dify ナレッジの引用�
 
 ## 仕組み
 
+全体の構成図は [docs/architecture.svg](docs/architecture.svg)（README の先頭にも表示）。構成を変えたら図も更新すること（利用者は文章だけの説明より図を求めている）。
+
 1. Valve `DIFY_API_KEYS`（カンマ / 改行区切り）のアプリごとに、`pipes()`（async のマニフォールド）が 1 モデルを返す。
    - モデル ID は `dify.<sha256(API キー)の先頭 12 桁>`。キーを作り直すと ID が変わる。
    - 表示名は Dify の `GET /v1/info` の `name`（アプリ名）。`APP_NAME_TTL`（300 秒）だけメモリにキャッシュ。取得失敗時は前回の名前、無ければ「Dify（…末尾4文字・接続できません）」。
